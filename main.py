@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import io
 import math
 import os
 import time
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import pygame
+from fastapi import FastAPI, Query
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
 
 WIDTH, HEIGHT = 1080, 1920
@@ -985,6 +989,115 @@ def start_export(mode: str) -> Exporter | None:
     return None
 
 
+app = FastAPI(title="Crazy Flowers", version="1.0")
+_web_lock = threading.Lock()
+_web_painters: dict[tuple[int, int], Painter] = {}
+
+
+def _ensure_web_pygame() -> None:
+    if not pygame.get_init():
+        pygame.init()
+    if not pygame.display.get_init():
+        pygame.display.init()
+    if not pygame.display.get_surface():
+        pygame.display.set_mode((1, 1), pygame.HIDDEN)
+
+
+def _get_web_painter(width: int, height: int) -> Painter:
+    _ensure_web_pygame()
+    key = (width, height)
+    with _web_lock:
+        painter = _web_painters.get(key)
+        if painter is None:
+            painter = Painter(width, height)
+            _web_painters[key] = painter
+        return painter
+
+
+def _encode_frame(canvas: pygame.Surface) -> bytes:
+    output = io.BytesIO()
+    pygame.image.save(canvas, output, "PNG")
+    return output.getvalue()
+
+
+ANIMATION_PAGE = """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Crazy Flowers</title>
+  <style>
+    html, body { width: 100%; height: 100%; margin: 0; background: #050505; }
+    body { display: grid; place-items: center; }
+    img { max-width: 100vw; max-height: 100vh; width: auto; height: auto; object-fit: contain; }
+  </style>
+</head>
+<body>
+  <img src="/animation.mjpg" alt="Crazy Flowers animation">
+</body>
+</html>
+"""
+
+
+@app.get("/", response_class=HTMLResponse)
+def animation_page() -> HTMLResponse:
+    return HTMLResponse(ANIMATION_PAGE)
+
+
+@app.get("/animation", response_class=HTMLResponse)
+def animation_alias() -> HTMLResponse:
+    return HTMLResponse(ANIMATION_PAGE)
+
+
+@app.get("/frame.png")
+def frame_png(
+    seconds: float = Query(default=0.0, ge=0.0),
+    width: int = Query(default=540, ge=160, le=1080),
+    height: int = Query(default=960, ge=284, le=1920),
+) -> Response:
+    painter = _get_web_painter(width, height)
+    with _web_lock:
+        canvas = painter.draw(seconds)
+        data = _encode_frame(canvas)
+    return Response(content=data, media_type="image/png")
+
+
+@app.get("/animation.mjpg")
+def animation_stream(
+    width: int = Query(default=540, ge=160, le=1080),
+    height: int = Query(default=960, ge=284, le=1920),
+    fps: int = Query(default=15, ge=1, le=30),
+) -> StreamingResponse:
+    painter = _get_web_painter(width, height)
+
+    def frames():
+        started = time.perf_counter()
+        frame_number = 0
+        while True:
+            seconds = (time.perf_counter() - started) % (INTRO_SECONDS + LOOP_SECONDS)
+            with _web_lock:
+                canvas = painter.draw(seconds)
+                data = _encode_frame(canvas)
+            yield b"--crazyflowers\r\nContent-Type: image/png\r\n\r\n" + data + b"\r\n"
+            frame_number += 1
+            next_frame = frame_number / fps
+            delay = next_frame - (time.perf_counter() - started)
+            if delay > 0:
+                time.sleep(delay)
+
+    return StreamingResponse(
+        frames(),
+        media_type="multipart/x-mixed-replace; boundary=crazyflowers",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
 def open_window(width: int, height: int) -> pygame.Surface:
     desk_w, desk_h = pygame.display.get_desktop_sizes()[0]
     fit = min(1.0, desk_w * 0.95 / width, desk_h * 0.88 / height)
@@ -1083,12 +1196,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Dönen lilyum buketi ve mavi kelebek")
     parser.add_argument("--scale", type=float, default=VIDEO_SCALE, help="tuval ölçeği (2 = 4K)")
     parser.add_argument("--export", choices=tuple(Exporter.MODES), help="tam döngüyü kaydet ve çık")
+    parser.add_argument("--server", action="store_true", help="FastAPI sunucusunu başlat")
+    parser.add_argument("--host", default="127.0.0.1", help="sunucu adresi")
+    parser.add_argument("--port", type=int, default=8000, help="sunucu portu")
     args = parser.parse_args()
     if not 0.2 <= args.scale <= 4.0:
         parser.error("--scale 0.2 ile 4 arasında olmalı")
     width, height = (2 * round(v * args.scale / 2) for v in (WIDTH, HEIGHT))
 
     os.environ.setdefault("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2")
+    if args.server:
+        import uvicorn
+
+        uvicorn.run(app, host=args.host, port=args.port)
+        return
+
     pygame.init()
     try:
         if args.export:
